@@ -114,7 +114,7 @@ class GeminiAgentClient:
 
     def _resolve_key_and_model(self) -> tuple[str, str, str]:
         with self._lock:
-            model = self._runtime_model or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+            model = self._runtime_model or os.getenv("GEMINI_MODEL", "gemini-flash-latest").strip() or "gemini-flash-latest"
             if self._explicit_empty:
                 return "", model, "none"
             if self._runtime_api_key:
