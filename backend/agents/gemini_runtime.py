@@ -175,6 +175,12 @@ class GeminiAgentClient:
                 delay = max(4.0, min(delay, 62.0))
                 time.sleep(delay)
                 continue
+            print("===== GEMINI ERROR =====")
+            print("MODEL:", model)
+            print("URL:", url)
+            print("STATUS:", status_code)
+            print("BODY:", detail)
+            print("========================")
             raise GeminiRuntimeError(f"Gemini API error ({status_code or 'unknown'}): {detail}")
 
         data = resp.json()
