@@ -420,6 +420,31 @@ class TestSentinelPhase2(unittest.TestCase):
             client.run_specialist_agent(AGENT_SPECS["AGENT_GRAPH"], bb, task_instruction="Build graph")
         self.assertEqual(seen_modes[0], "ANY")
 
+    def test_gemini_daily_quota_429_switches_to_fallback_model_immediately(self) -> None:
+        called_urls: list[str] = []
+
+        def quota_fallback_stub(url: str, **kwargs):
+            called_urls.append(url)
+            if "gemini-flash-latest" in url:
+                return _StubResp(
+                    {
+                        "error": {
+                            "code": 429,
+                            "message": "Quota exceeded for generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.8-flash",
+                        }
+                    },
+                    status_code=429,
+                )
+            return _StubResp({"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}] })
+
+        client = GeminiAgentClient(api_key="stub-key", model="gemini-flash-latest", post_fn=quota_fallback_stub)
+        cand = client._call_generate_content({"contents": [{"parts": [{"text": "ping"}]}]})
+        self.assertIn("candidates", {"candidates": [cand]})
+        self.assertEqual(len(called_urls), 2)
+        self.assertIn("gemini-flash-latest", called_urls[0])
+        self.assertIn("gemini-flash-lite-latest", called_urls[1])
+        self.assertEqual(client.status()["model"], "gemini-flash-lite-latest")
+
     def test_enriched_subgraph_highlights_and_node_details(self) -> None:
         gw = SovereignPrivacyGateway()
         graph = TemporalGraphEngine()

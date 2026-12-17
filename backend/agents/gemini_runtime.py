@@ -112,9 +112,18 @@ class GeminiAgentClient:
                 self._runtime_model = model.strip()
             return self.status()
 
+    FALLBACK_MODELS: tuple[str, ...] = (
+        "gemini-flash-lite-latest",
+        "gemini-2.5-flash-lite",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash",
+        "gemini-flash-latest",
+    )
+
     def _resolve_key_and_model(self) -> tuple[str, str, str]:
         with self._lock:
-            model = self._runtime_model or os.getenv("GEMINI_MODEL", "gemini-flash-latest").strip() or "gemini-flash-latest"
+            model = self._runtime_model or os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest").strip() or "gemini-flash-lite-latest"
             if self._explicit_empty:
                 return "", model, "none"
             if self._runtime_api_key:
@@ -163,21 +172,21 @@ class GeminiAgentClient:
         url, post_kwargs = self._build_request(api_key, model, body, self._is_real_http)
         key_source = _src
         fell_back_key = False
-        fell_back_model = False
+        tried_models: set[str] = {model}
         resp = None
-        for attempt in range(6):
+        for attempt in range(8):
             if self._is_real_http:
                 with self._lock:
                     now = time.monotonic()
                     elapsed = now - self._last_request_ts
-                    if elapsed < 4.1:
-                        time.sleep(4.1 - elapsed)
+                    if elapsed < 1.2:
+                        time.sleep(1.2 - elapsed)
                     self._last_request_ts = time.monotonic()
             try:
                 resp = self._post_fn(url, **post_kwargs)
             except requests.exceptions.Timeout as exc:
-                if attempt < 4:
-                    time.sleep(3.0 * (attempt + 1))
+                if attempt < 3:
+                    time.sleep(2.0 * (attempt + 1))
                     continue
                 safe_msg = str(exc).replace(api_key, "***")
                 raise GeminiRuntimeError(f"Gemini HTTP request failed: {safe_msg}") from exc
@@ -190,13 +199,30 @@ class GeminiAgentClient:
                 break
 
             detail = getattr(resp, "text", "")[:500].replace(api_key, "***")
-            if status_code in (429, 503) and attempt < 5:
+            is_daily_quota = (
+                status_code == 429
+                and any(tok in detail for tok in ("PerDay", "per day", "FreeTier", "limit: 20"))
+            )
+            # Auto-recovery 1: 404 or daily free-tier quota exhausted -> immediately switch to next fallback model
+            if status_code == 404 or is_daily_quota:
+                next_model = next((m for m in self.FALLBACK_MODELS if m not in tried_models), None)
+                if next_model:
+                    reason = "404 not found" if status_code == 404 else "429 daily quota exhausted"
+                    print(f"[gemini] model '{model}' {reason}; switching to '{next_model}'", flush=True)
+                    with self._lock:
+                        self._runtime_model = next_model
+                    model = next_model
+                    tried_models.add(model)
+                    url, post_kwargs = self._build_request(api_key, model, body, self._is_real_http)
+                    continue
+
+            if status_code in (429, 503) and attempt < 4:
                 match = re.search(r"retry(?:Delay| in)\s*[:\"]*\s*([0-9]+(?:\.[0-9]+)?)s", detail, re.IGNORECASE)
-                delay = float(match.group(1)) + 1.5 if match else (10.0 * (attempt + 1))
-                delay = max(4.0, min(delay, 62.0))
+                delay = float(match.group(1)) + 1.0 if match else (6.0 * (attempt + 1))
+                delay = max(2.0, min(delay, 30.0))
                 time.sleep(delay)
                 continue
-            # Auto-recovery 1: a key pasted into the popup (runtime) is rejected -> use the Render env key.
+            # Auto-recovery 2: a key pasted into the popup (runtime) is rejected -> use the Render env key.
             if status_code in (400, 401, 403) and key_source == "runtime" and not fell_back_key:
                 env_key = self._env_or_dotenv_key()
                 if env_key and env_key != api_key:
@@ -207,14 +233,6 @@ class GeminiAgentClient:
                     api_key, key_source, fell_back_key = env_key, "env", True
                     url, post_kwargs = self._build_request(api_key, model, body, self._is_real_http)
                     continue
-            # Auto-recovery 2: model name unknown (404) -> use the always-valid alias once.
-            if status_code == 404 and model != "gemini-flash-latest" and not fell_back_model:
-                print(f"[gemini] model '{model}' not found; falling back to gemini-flash-latest", flush=True)
-                with self._lock:
-                    self._runtime_model = "gemini-flash-latest"
-                model, fell_back_model = "gemini-flash-latest", True
-                url, post_kwargs = self._build_request(api_key, model, body, self._is_real_http)
-                continue
             print("===== GEMINI ERROR =====")
             print("MODEL:", model)
             print("URL:", url)

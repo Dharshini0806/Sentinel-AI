@@ -1121,7 +1121,10 @@ function renderCasesAndStr() {
 
   const active = getSelectedCase();
   const strBox = document.getElementById("strReportPreview");
-  if (!active || !active.str_report) return;
+  if (!active || !active.str_report || !active.str_report.report_id) {
+    strBox.innerHTML = `<div class="inspector-empty">No FIU-IND STR generated for ${escapeHtml(active?.case_id || "this case")} (${escapeHtml(active?.status || "PENDING")}). Select a completed case from the table to inspect or export its STR.</div>`;
+    return;
+  }
   const r = active.str_report;
   strBox.innerHTML = `
     <div class="str-block">
