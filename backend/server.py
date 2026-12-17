@@ -70,10 +70,45 @@ class SentinelRuntime:
             gateway=self.gateway,
             on_event=self._handle_transaction,
         )
+        self._hydrate_persisted_graphs()
         self.simulator.start()
 
         if seed_initial_case and self.gemini.status()["configured"]:
             threading.Thread(target=self._seed_demo_case, daemon=True).start()
+
+    def _hydrate_persisted_graphs(self) -> None:
+        """Re-hydrates TemporalGraphEngine from persisted case STR annexes on restart without re-triggering."""
+        with self._lock:
+            for case in self._cases:
+                annex = (case.str_report or {}).get("transaction_annex") or []
+                if not annex or not case.ring_id:
+                    continue
+                self.graph._investigated_rings.add(case.ring_id)
+                tag = "SMURFING" if "SMU" in case.ring_id else ("SYNTHETIC_RING" if "SYN" in case.ring_id else "LAYERING")
+                for hop in annex:
+                    ev = BlindTransactionEvent(
+                        tx_token=hop["tx_token"],
+                        src_acct_token=hop["src_acct_token"],
+                        dst_acct_token=hop["dst_acct_token"],
+                        src_bank_id=hop["src_bank"],
+                        dst_bank_id=hop["dst_bank"],
+                        rail=hop["rail"],
+                        amount_inr=float(hop["amount_inr"]),
+                        timestamp_ms=int(hop["timestamp_ms"]),
+                        device_token=f"bt_dev_persisted_{case.ring_id[-4:]}",
+                        pan_token=f"bt_pan_persisted_{case.ring_id[-4:]}",
+                        ip_subnet_hash="bt_ip_persisted",
+                        src_account_age_days=14,
+                        dst_account_age_days=18,
+                        src_dormant_days=0,
+                        dst_dormant_days=0,
+                        src_kyc_tier="MIN_KYC",
+                        dst_kyc_tier="EKYC_OTP",
+                        is_merchant_mcc=False,
+                        scenario_tag=tag,
+                        ring_id=case.ring_id,
+                    )
+                    self.graph.ingest(ev)
 
     def _init_db(self) -> None:
         conn = sqlite3.connect(self.db_path)
@@ -256,6 +291,7 @@ class SentinelRuntime:
 
     def _handle_case_updated(self, case: FraudCase) -> None:
         with self._lock:
+            self._persist_case(case)
             idx = next((i for i, c in enumerate(self._cases) if c.case_id == case.case_id), None)
             if idx is None:
                 self._cases.insert(0, case)
@@ -264,7 +300,6 @@ class SentinelRuntime:
             self._active_ring_id = case.ring_id
             if case.blackboard:
                 self._blackboards[case.investigation_id] = case.blackboard
-        self._persist_case(case)
         self._broadcast("case_updated", case.to_dict())
 
     def apply_case_action(
@@ -416,7 +451,10 @@ class SentinelRuntime:
             steps_out = [s.to_dict() for s in self._timeline_steps[-100:]]
             ring_id = self._active_ring_id or (self._cases[0].ring_id if self._cases else None)
             latest_bb = None
-            if cases_out:
+            active_bbs = [bb for bb in self._blackboards.values() if bb.get("status") == "ACTIVE"]
+            if active_bbs:
+                latest_bb = active_bbs[-1]
+            elif cases_out:
                 latest_bb = cases_out[0].get("blackboard")
             elif self._blackboards:
                 latest_bb = list(self._blackboards.values())[-1]

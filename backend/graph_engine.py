@@ -79,8 +79,8 @@ class TemporalGraphEngine:
             return None
 
         ring_events = [e for e in self._events if e.ring_id == event.ring_id]
-        # Wait until the ring has enough multi-bank structure to analyze meaningfully
-        min_edges = 4 if event.scenario_tag != "SMURFING" else 8
+        # Wait until the ring has full multi-bank topology (including cashout/exit hops) before triggering
+        min_edges = 10 if event.scenario_tag == "SMURFING" else (6 if event.scenario_tag in ("LAYERING", "SYNTHETIC_RING") else 4)
         if len(ring_events) < min_edges:
             return None
 

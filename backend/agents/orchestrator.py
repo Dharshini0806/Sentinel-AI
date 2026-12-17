@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import traceback
 import uuid
 from typing import Any, Callable
 
@@ -94,13 +95,24 @@ class DynamicAgentOrchestrator:
         )
 
         if self.on_investigation_started:
+            init_banks = forensics.get("banks", [])
+            init_accts = sorted(
+                {e["src_acct_token"] for e in forensics.get("edges", [])}
+                | {e["dst_acct_token"] for e in forensics.get("edges", [])}
+            )
+            init_txs = [e["tx_token"] for e in forensics.get("edges", [])]
             self.on_investigation_started(
                 {
                     "investigation_id": inv_id,
                     "case_id": case_id,
                     "ring_id": ring_id,
+                    "scenario_tag": forensics.get("scenario_tag", "ANOMALY"),
                     "dominant_signal": dominant_signal,
                     "trigger_tx_token": trigger_tx,
+                    "involved_banks": init_banks,
+                    "total_exposure_inr": forensics.get("unique_exposure_inr", 0.0),
+                    "suspect_account_tokens": init_accts,
+                    "suspect_tx_tokens": init_txs,
                     "timestamp_ms": int(time.time() * 1000),
                 }
             )
@@ -114,10 +126,22 @@ class DynamicAgentOrchestrator:
             seq += 1
             return val
 
+        def current_conf_score() -> float:
+            if blackboard.confidence_breakdown and blackboard.confidence_breakdown.get("final_score") is not None:
+                return round(float(blackboard.confidence_breakdown["final_score"]), 1)
+            bd = tool_compute_confidence_meter(
+                forensics,
+                id_res=blackboard.agent_outputs.get("AGENT_ID"),
+                tx_res=blackboard.agent_outputs.get("AGENT_TX"),
+                graph_res=blackboard.agent_outputs.get("AGENT_GRAPH"),
+                rebuttal_verified=bool(blackboard.resolved_challenges),
+            )
+            return round(float(bd.final_score), 1)
+
         def handle_tool_call(agent_id: str, tool_name: str, result: dict[str, Any]) -> None:
             spec = AGENT_SPECS[agent_id]
             cites = self._pick_valid_citations(blackboard, [trigger_cite])
-            conf_now = (blackboard.confidence_breakdown or {}).get("final_score")
+            conf_now = current_conf_score()
             self._emit_step(
                 steps,
                 blackboard,
@@ -165,7 +189,7 @@ class DynamicAgentOrchestrator:
                 challenge_query = plan_json.get("challenge_query", "").strip()
                 final_containment_tier = plan_json.get("containment_tier", final_containment_tier)
                 is_done = bool(plan_json.get("investigation_complete"))
-                curr_conf = (blackboard.confidence_breakdown or {}).get("final_score")
+                curr_conf = current_conf_score()
                 last_plan_cites = plan_cites
                 last_plan_rationale = rationale
 
@@ -230,6 +254,9 @@ class DynamicAgentOrchestrator:
                             ),
                         )
                         break
+                    # If planner picked ACTION_GATE prematurely, dispatch the missing closing specialist
+                    next_agent = "AGENT_RISK" if "AGENT_RISK" not in blackboard.agent_outputs else "AGENT_XAI"
+                    action_type = "DISPATCH_SPECIALIST"
 
                 if next_agent not in AGENT_SPECS or next_agent == "AGENT_ORCH":
                     raise GeminiRuntimeError(f"Orchestrator selected invalid specialist target: {next_agent}")
@@ -258,10 +285,26 @@ class DynamicAgentOrchestrator:
                 agent_ms = max(1, int((time.perf_counter() - t_agent_start) * 1000))
 
                 blackboard.record_agent_output(next_agent, agent_json)
-                step_conf = self._extract_step_confidence(next_agent, agent_json, blackboard)
-
+                if next_agent == "AGENT_RISK":
+                    bd = tool_compute_confidence_meter(
+                        forensics,
+                        id_res=blackboard.agent_outputs.get("AGENT_ID"),
+                        tx_res=blackboard.agent_outputs.get("AGENT_TX"),
+                        graph_res=blackboard.agent_outputs.get("AGENT_GRAPH"),
+                        rebuttal_verified=bool(blackboard.resolved_challenges),
+                    )
+                    blackboard.confidence_breakdown = bd.to_dict()
                 if is_challenge_turn:
                     blackboard.resolve_challenges_for(next_agent, agent_json.get("reasoning", ""))
+                    if "AGENT_RISK" in blackboard.agent_outputs or blackboard.confidence_breakdown is not None:
+                        bd = tool_compute_confidence_meter(
+                            forensics,
+                            id_res=blackboard.agent_outputs.get("AGENT_ID"),
+                            tx_res=blackboard.agent_outputs.get("AGENT_TX"),
+                            graph_res=blackboard.agent_outputs.get("AGENT_GRAPH"),
+                            rebuttal_verified=bool(blackboard.resolved_challenges),
+                        )
+                        blackboard.confidence_breakdown = bd.to_dict()
                     step_type = "REBUTTAL"
                     msg_type = "REBUTTAL"
                     title = f"Challenge Rebuttal ({spec.name})"
@@ -281,6 +324,8 @@ class DynamicAgentOrchestrator:
                     msg_type = "AGENT_FINDING"
                     title = agent_json.get("key_finding") or f"{spec.name} Structured Assessment"
 
+                step_conf = self._extract_step_confidence(next_agent, agent_json, blackboard)
+
                 blackboard.post_message(
                     from_agent=next_agent,
                     to_agent="BLACKBOARD",
@@ -296,18 +341,23 @@ class DynamicAgentOrchestrator:
                     if step_type == "REBUTTAL"
                     else ("CHALLENGE_BENIGN" if step_type == "CHALLENGE" else "SUPPORT_FRAUD")
                 )
-                debate_conf = (
+                raw_debate_conf = (
                     step_conf
                     if step_conf is not None
-                    else float((blackboard.confidence_breakdown or {}).get("final_score", 75.0))
+                    else (blackboard.confidence_breakdown or {}).get("final_score", 75.0)
                 )
+                try:
+                    debate_conf = max(0.0, min(100.0, float(raw_debate_conf if raw_debate_conf is not None else 75.0)))
+                except (TypeError, ValueError):
+                    debate_conf = 75.0
+                debate_reasoning = str(agent_json.get("reasoning") or agent_json.get("key_finding") or title).strip()
                 debate_arg = debate_session.submit_argument(
                     agent_id=next_agent,
                     agent_name=spec.name,
                     claim=title,
                     evidence=agent_cites,
                     confidence=debate_conf,
-                    reasoning=agent_json.get("reasoning", ""),
+                    reasoning=debate_reasoning,
                     stance=debate_stance,
                     round_num=debate_round,
                 )
@@ -363,12 +413,14 @@ class DynamicAgentOrchestrator:
                 )
 
             if debate_session.submissions:
-                final_conf_val = float(
-                    (blackboard.confidence_breakdown or {}).get(
-                        "final_score",
-                        blackboard.agent_outputs.get("AGENT_RISK", {}).get("final_score", 80.0),
-                    )
+                raw_final_conf = (blackboard.confidence_breakdown or {}).get(
+                    "final_score",
+                    blackboard.agent_outputs.get("AGENT_RISK", {}).get("final_score", 80.0),
                 )
+                try:
+                    final_conf_val = max(0.0, min(100.0, float(raw_final_conf if raw_final_conf is not None else 80.0)))
+                except (TypeError, ValueError):
+                    final_conf_val = 80.0
                 verdict = debate_session.collect_and_synthesize(
                     orchestrator_claim=f"Consortium verdict: {final_containment_tier}",
                     orchestrator_evidence=last_plan_cites,
@@ -398,7 +450,10 @@ class DynamicAgentOrchestrator:
                 containment_tier=final_containment_tier,
             )
 
-        except (GeminiConfigError, GeminiRuntimeError) as exc:
+        except (GeminiConfigError, GeminiRuntimeError, Exception) as exc:
+            if not isinstance(exc, (GeminiConfigError, GeminiRuntimeError)):
+                print(f"[orchestrator] Unexpected error during {inv_id}: {exc}", flush=True)
+                traceback.print_exc()
             err_kind = "GEMINI_CONFIG_REQUIRED" if isinstance(exc, GeminiConfigError) else "GEMINI_RUNTIME_ERROR"
             blackboard.status = err_kind
             blackboard.post_message(
@@ -653,17 +708,23 @@ class DynamicAgentOrchestrator:
         agent_json: dict[str, Any],
         blackboard: InvestigationBlackboard,
     ) -> float | None:
-        if agent_id == "AGENT_ID" and "identity_risk_score" in agent_json:
-            return round(float(agent_json["identity_risk_score"]), 1)
-        if agent_id == "AGENT_TX" and "tx_risk_score" in agent_json:
-            return round(float(agent_json["tx_risk_score"]), 1)
-        if agent_id == "AGENT_GRAPH" and "graph_risk_score" in agent_json:
-            return round(float(agent_json["graph_risk_score"]), 1)
-        if agent_id == "AGENT_RISK" and "final_score" in agent_json:
-            return round(float(agent_json["final_score"]), 1)
-        if blackboard.confidence_breakdown and "final_score" in blackboard.confidence_breakdown:
-            return round(float(blackboard.confidence_breakdown["final_score"]), 1)
-        return None
+        key_by_agent = {
+            "AGENT_ID": "identity_risk_score",
+            "AGENT_TX": "tx_risk_score",
+            "AGENT_GRAPH": "graph_risk_score",
+            "AGENT_RISK": "final_score",
+        }
+        raw: Any = None
+        if agent_id in key_by_agent and agent_json.get(key_by_agent[agent_id]) is not None:
+            raw = agent_json[key_by_agent[agent_id]]
+        elif blackboard.confidence_breakdown and blackboard.confidence_breakdown.get("final_score") is not None:
+            raw = blackboard.confidence_breakdown["final_score"]
+        if raw is None:
+            return None
+        try:
+            return round(max(0.0, min(100.0, float(raw))), 1)
+        except (TypeError, ValueError):
+            return None
 
     @staticmethod
     def _pick_valid_citations(

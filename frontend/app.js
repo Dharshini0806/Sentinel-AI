@@ -127,12 +127,12 @@ function renderTopAndSim() {
   const gem = snap.gemini || {};
   const gemBtn = document.getElementById("geminiConfigBtn");
   const gemText = document.getElementById("geminiStatusText");
-  if (gem.configured) {
+  if (gem.configured && !gem.invalid_key) {
     gemBtn.classList.remove("missing");
-    gemText.textContent = `GEMINI: ${gem.model || "gemini-2.5-flash"}`;
+    gemText.textContent = `GEMINI: ${gem.model || "gemini-flash-lite-latest"}`;
   } else {
     gemBtn.classList.add("missing");
-    gemText.textContent = "CONFIGURE GEMINI KEY";
+    gemText.textContent = gem.invalid_key ? "INVALID GEMINI KEY (UPDATE)" : "CONFIGURE GEMINI KEY";
   }
 }
 
@@ -372,10 +372,11 @@ function renderCockpit() {
   // Explainability View (Specialist Claims + Separate Decision Orchestrator Synthesis)
   renderExplainabilityView(c);
 
-  // Cited AI Reasoning Panel
-  const feed = document.getElementById("cockpitReasoningFeed");
+  const cockpitFeed = document.getElementById("cockpitReasoningFeed");
   const steps = c.timeline_steps || [];
-  feed.innerHTML = steps.map((s, i) => renderTimelineCardHtml(s, i > 0 ? steps[i - 1].confidence_score : null)).join("");
+  cockpitFeed.innerHTML = steps
+    .map((s, i) => renderTimelineCardHtml(s, i > 0 ? steps[i - 1].confidence_score : null, c.confidence?.final_score, c.status))
+    .join("");
 }
 
 function renderExplainabilityView(c) {
@@ -391,7 +392,10 @@ function renderExplainabilityView(c) {
   const orchSub = verdict.orchestrator_submission || (ds.submissions || []).find((s) => s.agent_id === "AGENT_ORCH");
 
   if (!specialistEntries.length && !orchSub) {
-    box.innerHTML = `<div class="inspector-empty">${escapeHtml(c.summary || "No Gemini specialist debate submissions available for this case.")}</div>`;
+    const emptyMsg = c.status === "INVESTIGATING"
+      ? `Multi-agent swarm is actively investigating ${escapeHtml(c.ring_id)}. Specialist confidence cards and Orchestrator synthesis will stream here live.`
+      : (c.summary || "No Gemini specialist debate submissions available for this case.");
+    box.innerHTML = `<div class="inspector-empty">${escapeHtml(emptyMsg)}</div>`;
     return;
   }
 
@@ -440,7 +444,9 @@ function renderExplainabilityView(c) {
         <div class="card-section-label">Grounded Evidence</div>
         <div class="citation-row">${orchEvHtml}</div>
       </div>`
-    : "";
+    : (c.status === "INVESTIGATING"
+      ? `<div class="orchestrator-synthesis-box"><div class="reason-head"><span class="reason-agent cyan">Decision Orchestrator</span><span class="badge badge-amber">INVESTIGATING LIVE</span></div><div class="reason-body">Coordinating specialist agents and resolving counterfactual challenges for ${escapeHtml(c.ring_id)}…</div></div>`
+      : "");
 
   box.innerHTML = `${orchHtml}<div class="card-section-label" style="margin-top:6px;">Specialist Agent Assessments (${specialistEntries.length})</div>${specialistHtml}`;
 }
@@ -457,7 +463,7 @@ function getAgentGoalForStep(step) {
   return spec ? spec.goal : "Autonomous fraud investigation reasoning";
 }
 
-function renderTimelineCardHtml(step, prevConfidence = null) {
+function renderTimelineCardHtml(step, prevConfidence = null, fallbackScore = null, caseStatus = null) {
   const citesHtml = (step.citations || [])
     .map(
       (ct) => `
@@ -469,12 +475,15 @@ function renderTimelineCardHtml(step, prevConfidence = null) {
     .join("");
 
   const goalText = getAgentGoalForStep(step);
-  const confText = step.confidence_score != null
-    ? (prevConfidence != null && prevConfidence !== step.confidence_score
-        ? `${Number(prevConfidence).toFixed(1)} → ${Number(step.confidence_score).toFixed(1)} / 100`
-        : `${Number(step.confidence_score).toFixed(1)} / 100`)
-    : "Pending Fusion";
-  const confColor = step.confidence_score >= 85 ? "crimson" : (step.confidence_score >= 70 ? "amber" : "cyan");
+  const resolvedConf = step.confidence_score != null
+    ? step.confidence_score
+    : (caseStatus === "OPEN" && fallbackScore != null ? fallbackScore : null);
+  const confText = resolvedConf != null
+    ? (prevConfidence != null && prevConfidence !== resolvedConf
+        ? `${Number(prevConfidence).toFixed(1)} → ${Number(resolvedConf).toFixed(1)} / 100`
+        : `${Number(resolvedConf).toFixed(1)} / 100`)
+    : (step.step_type === "GEMINI_ERROR" ? "Blocked (API Error)" : "Scoring…");
+  const confColor = resolvedConf >= 85 ? "crimson" : (resolvedConf >= 70 ? "amber" : "cyan");
   const timeText = formatDurationMs(step.duration_ms);
   const tsText = formatTimestampMs(step.timestamp_ms);
 
@@ -577,8 +586,9 @@ function renderAgentTimelinePage() {
     let lastConf = null;
     streamEl.innerHTML = allSteps
       .map((s, idx) => {
-        const card = renderTimelineCardHtml(s, lastConf);
-        if (s.confidence_score != null) lastConf = s.confidence_score;
+        const card = renderTimelineCardHtml(s, lastConf, c?.confidence?.final_score, c?.status);
+        const effConf = s.confidence_score != null ? s.confidence_score : (c?.status === "OPEN" ? c?.confidence?.final_score : null);
+        if (effConf != null) lastConf = effConf;
         return `${idx > 0 ? '<div class="timeline-step-connector" aria-hidden="true">↓</div>' : ""}${card}`;
       })
       .join("");
@@ -640,9 +650,12 @@ function renderAgentTimelinePage() {
 }
 
 function renderBlackboardPanel(selectedCase) {
-  const bb = (selectedCase && selectedCase.blackboard && Object.keys(selectedCase.blackboard).length)
-    ? selectedCase.blackboard
-    : state.snapshot?.active_blackboard;
+  const liveBb = state.snapshot?.active_blackboard;
+  const bb = (liveBb && state.liveInvestigationId && liveBb.investigation_id === state.liveInvestigationId)
+    ? liveBb
+    : ((selectedCase && selectedCase.blackboard && Object.keys(selectedCase.blackboard).length)
+      ? selectedCase.blackboard
+      : liveBb);
   const box = document.getElementById("blackboardDetails");
   if (!box) return;
   if (!bb) {
@@ -1112,7 +1125,10 @@ function renderCasesAndStr() {
             <td class="tabular"><strong>${c.confidence.final_score}</strong></td>
             <td><span class="badge ${statusBadgeClass(c.status)}">${escapeHtml(c.status)}</span></td>
             <td class="mono-sm">${escapeHtml(formatTimestampMs(c.updated_at_ms))}</td>
-            <td><button class="mini-btn cyan-outline" data-select-str="${escapeHtml(c.case_id)}" type="button">Inspect</button></td>
+            <td>
+              <button class="mini-btn cyan-outline" data-select-str="${escapeHtml(c.case_id)}" type="button">Inspect</button>
+              <button class="mini-btn emerald-outline" data-open-cockpit="${escapeHtml(c.case_id)}" type="button">Cockpit</button>
+            </td>
           </tr>`
           )
           .join("")}
@@ -1122,7 +1138,10 @@ function renderCasesAndStr() {
   const active = getSelectedCase();
   const strBox = document.getElementById("strReportPreview");
   if (!active || !active.str_report || !active.str_report.report_id) {
-    strBox.innerHTML = `<div class="inspector-empty">No FIU-IND STR generated for ${escapeHtml(active?.case_id || "this case")} (${escapeHtml(active?.status || "PENDING")}). Select a completed case from the table to inspect or export its STR.</div>`;
+    const strMsg = active?.status === "INVESTIGATING"
+      ? `Investigation in progress for ${escapeHtml(active.case_id)} (${escapeHtml(active.ring_id)}). FIU-IND STR will be generated automatically once Decision Orchestrator finalizes.`
+      : `No FIU-IND STR generated for ${escapeHtml(active?.case_id || "this case")} (${escapeHtml(active?.status || "PENDING")}). Select a completed case from the table to inspect or export its STR.`;
+    strBox.innerHTML = `<div class="inspector-empty">${strMsg}</div>`;
     return;
   }
   const r = active.str_report;
@@ -1403,6 +1422,8 @@ function wireEvents() {
     const openCockpit = e.target.closest("[data-open-cockpit]");
     if (openCockpit) {
       state.selectedCaseId = openCockpit.dataset.openCockpit;
+      const selC = getSelectedCase();
+      if (selC?.ring_id) state.selectedGraphRingId = selC.ring_id;
       renderAll();
       switchView("cockpit");
       return;
@@ -1430,13 +1451,19 @@ function wireEvents() {
   // STR Exports
   document.getElementById("exportStrJsonBtn").addEventListener("click", () => {
     const c = getSelectedCase();
-    if (!c) return;
+    if (!c || !c.str_report || !c.str_report.report_id) {
+      showToast("No FIU-IND STR available yet for this case");
+      return;
+    }
     downloadFile(`${c.str_report.report_id}.json`, JSON.stringify(c.str_report, null, 2), "application/json");
   });
 
   document.getElementById("exportStrMdBtn").addEventListener("click", () => {
     const c = getSelectedCase();
-    if (!c) return;
+    if (!c || !c.str_report || !c.str_report.report_id) {
+      showToast("No FIU-IND STR available yet for this case");
+      return;
+    }
     const r = c.str_report;
     const md = [
       `# ${r.report_id} — FIU-IND Suspicious Transaction Report`,
@@ -1481,8 +1508,12 @@ function pushLiveTimelineEvent(step) {
     renderAgentTimelinePage();
     const streamEl = document.getElementById("agentTimelineStream");
     if (streamEl) streamEl.scrollTop = streamEl.scrollHeight;
+  } else if (state.selectedView === "cockpit") {
+    renderCockpit();
   }
 }
+
+let sseConnectedOnce = false;
 
 function connectSse() {
   const es = new EventSource("/api/stream");
@@ -1521,6 +1552,50 @@ if (state.selectedView === "graph") {
   es.addEventListener("investigation_started", (e) => {
     if (!state.snapshot) return;
     const ev = JSON.parse(e.data);
+    const banks = ev.involved_banks || [];
+    const existing = (state.snapshot.cases || []).find((c) => c.case_id === ev.case_id);
+    if (!existing) {
+      const bankHolds = {};
+      banks.forEach((b) => { bankHolds[b] = "INVESTIGATING"; });
+      state.snapshot.cases.unshift({
+        case_id: ev.case_id,
+        investigation_id: ev.investigation_id,
+        ring_id: ev.ring_id,
+        typology: `${ev.scenario_tag || "ANOMALY"}_INVESTIGATING`,
+        status: "INVESTIGATING",
+        queue: "ACTIVE",
+        assigned_analyst: "Unassigned",
+        priority: "P2_HIGH",
+        severity: "ELEVATED",
+        recommended_action: "SWARM_INVESTIGATING",
+        confidence: {
+          final_score: 0.0,
+          tier: "LOW",
+          formula: "Gemini 6-agent investigation in progress…",
+          factors: [],
+        },
+        total_exposure_inr: Number(ev.total_exposure_inr || 0),
+        involved_banks: banks,
+        suspect_account_tokens: ev.suspect_account_tokens || [],
+        suspect_tx_tokens: ev.suspect_tx_tokens || [],
+        bank_hold_status: bankHolds,
+        created_at_ms: ev.timestamp_ms || Date.now(),
+        updated_at_ms: ev.timestamp_ms || Date.now(),
+        summary: `Gemini multi-agent swarm investigating ${ev.dominant_signal} across ${banks.length || 4} banks…`,
+        timeline_steps: [],
+        blackboard: {},
+        debate_session: { submissions: [], orchestrator_verdict: { collected_responses: {} } },
+        str_report: {},
+        audit_trail: [],
+      });
+      state.selectedCaseId = ev.case_id;
+      state.selectedGraphRingId = ev.ring_id;
+      renderAll();
+      if (state.selectedView === "graph") {
+        loadGraphForRing(ev.ring_id);
+      }
+      showToast(`Case ${ev.case_id} created — Gemini Swarm Investigating ${ev.ring_id}`);
+    }
     pushLiveTimelineEvent({
       step_id: `START-${ev.investigation_id}`,
       investigation_id: ev.investigation_id,
@@ -1531,7 +1606,7 @@ if (state.selectedView === "graph") {
       agent_name: "Graph Pre-Screener",
       agent_goal: "Trigger multi-agent swarm on anomalous cross-bank signal.",
       title: `Investigation Started → ${ev.dominant_signal}`,
-      reasoning: `Triggered ${ev.investigation_id} for ${ev.ring_id} on dominant signal ${ev.dominant_signal}.`,
+      reasoning: `Triggered ${ev.investigation_id} (${ev.case_id}) for ${ev.ring_id} on dominant signal ${ev.dominant_signal}.`,
       citations: [{ type: "tx_token", ref_id: ev.trigger_tx_token, label: "Trigger Tx", value: ev.ring_id }],
       confidence_score: null,
       duration_ms: 0,
@@ -1556,20 +1631,27 @@ if (state.selectedView === "graph") {
     const ev = JSON.parse(e.data);
     const matchingCase = (state.snapshot.cases || []).find((c) => c.case_id === ev.case_id);
     if (matchingCase) {
-      matchingCase.debate_session = matchingCase.debate_session || { submissions: [] };
+      matchingCase.debate_session = matchingCase.debate_session || { submissions: [], orchestrator_verdict: { collected_responses: {} } };
       matchingCase.debate_session.submissions = matchingCase.debate_session.submissions || [];
       matchingCase.debate_session.submissions.push(ev.submission);
-      if (state.selectedView === "cockpit") renderExplainabilityView(matchingCase);
+      matchingCase.debate_session.orchestrator_verdict = matchingCase.debate_session.orchestrator_verdict || { collected_responses: {} };
+      matchingCase.debate_session.orchestrator_verdict.collected_responses = matchingCase.debate_session.orchestrator_verdict.collected_responses || {};
+      if (ev.submission?.agent_id && ev.submission.agent_id !== "AGENT_ORCH") {
+        matchingCase.debate_session.orchestrator_verdict.collected_responses[ev.submission.agent_id] = ev.submission;
+      }
+      if (state.selectedView === "cockpit" && getSelectedCase()?.case_id === ev.case_id) {
+        renderExplainabilityView(matchingCase);
+      }
     }
   });
 
   es.addEventListener("confidence_updated", (e) => {
     if (!state.snapshot) return;
     const ev = JSON.parse(e.data);
-    if (ev.confidence_breakdown && state.selectedView === "cockpit") {
-      const c = getSelectedCase();
-      if (c && c.investigation_id === ev.investigation_id) {
-        c.confidence = ev.confidence_breakdown;
+    const matchingCase = (state.snapshot.cases || []).find((c) => c.case_id === ev.case_id || c.investigation_id === ev.investigation_id);
+    if (ev.confidence_breakdown && matchingCase) {
+      matchingCase.confidence = ev.confidence_breakdown;
+      if (state.selectedView === "cockpit" && getSelectedCase()?.case_id === matchingCase.case_id) {
         renderCockpit();
       }
     }
@@ -1578,6 +1660,14 @@ if (state.selectedView === "graph") {
   es.addEventListener("orchestrator_verdict", (e) => {
     if (!state.snapshot) return;
     const ev = JSON.parse(e.data);
+    const matchingCase = (state.snapshot.cases || []).find((c) => c.case_id === ev.case_id || c.investigation_id === ev.investigation_id);
+    if (matchingCase && ev.verdict) {
+      matchingCase.debate_session = matchingCase.debate_session || {};
+      matchingCase.debate_session.orchestrator_verdict = ev.verdict;
+      if (state.selectedView === "cockpit" && getSelectedCase()?.case_id === matchingCase.case_id) {
+        renderExplainabilityView(matchingCase);
+      }
+    }
     showToast(`Orchestrator Verdict: ${ev.verdict?.winning_claim || "Converged"} (${ev.verdict?.final_orchestrator_confidence ?? "—"}/100)`);
   });
 
@@ -1619,17 +1709,23 @@ if (state.selectedView === "graph") {
     if (!state.snapshot) return;
     const updated = JSON.parse(e.data);
     const idx = (state.snapshot.cases || []).findIndex((c) => c.case_id === updated.case_id);
+    const prevStatus = idx >= 0 ? state.snapshot.cases[idx].status : null;
     if (idx === -1) {
       state.snapshot.cases.unshift(updated);
       state.selectedCaseId = updated.case_id;
       state.selectedGraphRingId = updated.ring_id;
-      if (updated.status === "GEMINI_CONFIG_REQUIRED" || updated.status === "GEMINI_RUNTIME_ERROR") {
-        showToast(`Gemini required for ${updated.case_id}: ${updated.status}`);
-      } else {
-        showToast(`New Investigation Completed: ${updated.case_id} (${updated.confidence.final_score}/100)`);
-      }
     } else {
       state.snapshot.cases[idx] = updated;
+    }
+    if (updated.status === "GEMINI_CONFIG_REQUIRED" || updated.status === "GEMINI_RUNTIME_ERROR") {
+      if (updated.status === "GEMINI_CONFIG_REQUIRED" && state.snapshot.gemini) {
+        state.snapshot.gemini.invalid_key = true;
+      }
+      showToast(`Gemini required for ${updated.case_id}: ${updated.status}`);
+    } else if (updated.status === "INVESTIGATING" && idx === -1) {
+      showToast(`Case ${updated.case_id} created — Gemini Swarm Investigating ${updated.ring_id}`);
+    } else if (prevStatus === "INVESTIGATING" && updated.status === "OPEN") {
+      showToast(`Investigation Completed: ${updated.case_id} (${updated.confidence.final_score}/100)`);
     }
     state.snapshot.stats.active_rings = state.snapshot.cases.filter(
       (c) => !["FALSE_POSITIVE", "CLOSED_FALSE_POSITIVE", "GEMINI_CONFIG_REQUIRED", "GEMINI_RUNTIME_ERROR"].includes(c.status)
@@ -1638,13 +1734,25 @@ if (state.selectedView === "graph") {
       .filter((c) => !["FALSE_POSITIVE", "CLOSED_FALSE_POSITIVE", "GEMINI_CONFIG_REQUIRED", "GEMINI_RUNTIME_ERROR"].includes(c.status))
       .reduce((acc, c) => acc + c.total_exposure_inr, 0);
     renderAll();
+    if (state.selectedView === "graph" && updated.ring_id === state.selectedGraphRingId) {
+      loadGraphForRing(updated.ring_id);
+    }
   });
 
   es.onerror = () => {
     document.getElementById("sseStatusText").textContent = "RECONNECTING…";
   };
-  es.onopen = () => {
+  es.onopen = async () => {
     document.getElementById("sseStatusText").textContent = "LIVE TELEMETRY";
+    if (sseConnectedOnce) {
+      try {
+        state.snapshot = await apiGet("/api/state");
+        renderAll();
+      } catch {
+        // ignore transient reconnect fetch errors
+      }
+    }
+    sseConnectedOnce = true;
   };
 }
 

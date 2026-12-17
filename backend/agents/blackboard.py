@@ -226,14 +226,34 @@ class InvestigationBlackboard:
                 )
                 seen.add(ref_id)
 
+        if not grounded and self.graph_engine is not None:
+            with self._lock:
+                self.forensics = self.graph_engine.compute_ring_forensics(self.ring_id)
+                self.valid_refs = self._build_valid_evidence_index()
+            for item in raw_refs or []:
+                ref_id = str(item.get("ref_id", "")).strip()
+                if ref_id in self.valid_refs and ref_id not in seen:
+                    canon = self.valid_refs[ref_id]
+                    grounded.append(
+                        EvidenceCitation(
+                            type=canon.type,
+                            ref_id=canon.ref_id,
+                            label=str(item.get("label") or canon.label),
+                            value=str(item.get("value") or canon.value),
+                        )
+                    )
+                    seen.add(ref_id)
+
         if not grounded:
             raise ValueError("Agent output failed evidence grounding: at least 1 valid Blackboard ref_id is required.")
         return grounded
 
     def available_evidence_catalog(self) -> list[dict[str, str]]:
-        """Compact catalog of valid ref_ids agents may cite."""
+        """Compact catalog of valid ref_ids agents may cite (prioritizing metrics and collisions)."""
         with self._lock:
-            return [c.to_dict() for c in list(self.valid_refs.values())[:24]]
+            metrics_first = [c for c in self.valid_refs.values() if c.type == "graph_metric" or "Collision" in c.label]
+            others = [c for c in self.valid_refs.values() if c.type != "graph_metric" and "Collision" not in c.label]
+            return [c.to_dict() for c in (metrics_first + others)[:40]]
 
     def to_prompt_context(self) -> dict[str, Any]:
         """Structured Blackboard snapshot fed to Gemini (withholds raw metrics so tools must be called)."""

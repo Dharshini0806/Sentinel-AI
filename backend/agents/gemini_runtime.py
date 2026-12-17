@@ -174,7 +174,9 @@ class GeminiAgentClient:
         fell_back_key = False
         tried_models: set[str] = {model}
         resp = None
-        for attempt in range(8):
+        last_status = 0
+        last_detail = ""
+        for attempt in range(10):
             if self._is_real_http:
                 with self._lock:
                     now = time.monotonic()
@@ -184,9 +186,9 @@ class GeminiAgentClient:
                     self._last_request_ts = time.monotonic()
             try:
                 resp = self._post_fn(url, **post_kwargs)
-            except requests.exceptions.Timeout as exc:
-                if attempt < 3:
-                    time.sleep(2.0 * (attempt + 1))
+            except requests.exceptions.RequestException as exc:
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
                     continue
                 safe_msg = str(exc).replace(api_key, "***")
                 raise GeminiRuntimeError(f"Gemini HTTP request failed: {safe_msg}") from exc
@@ -199,6 +201,8 @@ class GeminiAgentClient:
                 break
 
             detail = getattr(resp, "text", "")[:500].replace(api_key, "***")
+            last_status = status_code
+            last_detail = detail
             is_daily_quota = (
                 status_code == 429
                 and any(tok in detail for tok in ("PerDay", "per day", "FreeTier", "limit: 20"))
@@ -240,9 +244,21 @@ class GeminiAgentClient:
             print("STATUS:", status_code)
             print("BODY:", detail)
             print("========================")
+            if status_code == 401 and "ACCESS_TOKEN_TYPE_UNSUPPORTED" in detail and api_key.startswith("AQ."):
+                raise GeminiConfigError(
+                    "Invalid GEMINI_API_KEY format ('AQ.*' token rejected with 401 ACCESS_TOKEN_TYPE_UNSUPPORTED). "
+                    "Please configure a valid Google AI Studio API key (starting with 'AIza...') in .env or the Gemini Engine modal."
+                )
             raise GeminiRuntimeError(f"Gemini API error ({status_code or 'unknown'}): {detail}")
 
-        data = resp.json()
+        if resp is None or not getattr(resp, "ok", False):
+            raise GeminiRuntimeError(f"Gemini API error ({last_status or 'unknown'}): {last_detail}")
+
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            snippet = getattr(resp, "text", "")[:300].replace(api_key, "***")
+            raise GeminiRuntimeError(f"Gemini returned non-JSON response: {snippet}") from exc
         candidates = data.get("candidates") or []
         if not candidates:
             raise GeminiRuntimeError(f"Gemini returned no candidates: {data}")
@@ -250,8 +266,8 @@ class GeminiAgentClient:
 
     @staticmethod
     def _extract_json_text(candidate: dict[str, Any]) -> dict[str, Any]:
-        parts = candidate.get("content", {}).get("parts", [])
-        text_chunks = [p.get("text", "") for p in parts if "text" in p]
+        parts = (candidate.get("content") or {}).get("parts") or []
+        text_chunks = [p.get("text", "") for p in parts if isinstance(p, dict) and "text" in p]
         raw = "".join(text_chunks).strip()
         if raw.startswith("```"):
             lines = raw.splitlines()
@@ -261,9 +277,14 @@ class GeminiAgentClient:
                 lines = lines[:-1]
             raw = "\n".join(lines).strip()
         try:
-            return json.loads(raw)
+            parsed = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise GeminiRuntimeError(f"Gemini did not return valid JSON: {raw[:300]}") from exc
+        if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+            parsed = parsed[0]
+        if not isinstance(parsed, dict):
+            raise GeminiRuntimeError(f"Gemini returned unexpected JSON type ({type(parsed).__name__}): {raw[:300]}")
+        return parsed
 
     def run_orchestrator_plan(
         self,
@@ -341,16 +362,16 @@ class GeminiAgentClient:
                 "generationConfig": {"temperature": 0.1},
             }
             cand = self._call_generate_content(tool_body)
-            model_content = cand.get("content", {})
-            parts = model_content.get("parts", [])
-            fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
+            model_content = cand.get("content") or {}
+            parts = model_content.get("parts") or []
+            fn_calls = [p["functionCall"] for p in parts if isinstance(p, dict) and isinstance(p.get("functionCall"), dict)]
             if not fn_calls:
                 break
 
             contents.append({"role": "model", "parts": parts})
             fn_responses = []
             for fc in fn_calls:
-                t_name = fc["name"]
+                t_name = str(fc.get("name", ""))
                 t_args = fc.get("args") or {}
                 try:
                     t_result = execute_agent_tool(t_name, t_args, blackboard)
@@ -512,4 +533,7 @@ class GeminiAgentClient:
             repaired_json = self._extract_json_text(repaired_cand)
             validate_required_fields(repaired_json, schema)
             parsed.update(repaired_json)
-            return blackboard.verify_evidence_references(parsed.get(evidence_key))
+            try:
+                return blackboard.verify_evidence_references(parsed.get(evidence_key))
+            except ValueError as exc:
+                raise GeminiRuntimeError(str(exc)) from exc

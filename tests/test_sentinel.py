@@ -717,6 +717,56 @@ class TestSentinelPhase2(unittest.TestCase):
             finally:
                 rt2.simulator.stop()
 
+    def test_case_still_created_on_grounding_failure_empty_reasoning_or_bad_json(self) -> None:
+        # 1) Non-JSON HTTP 200 response must still produce a persisted GEMINI_RUNTIME_ERROR case
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rt = SentinelRuntime(step_delay_sec=0.0, seed_initial_case=False, db_path=Path(tmpdir) / "bad_json.db")
+            try:
+                class _RawResp:
+                    status_code = 200
+                    ok = True
+                    text = "<html>502 Bad Gateway</html>"
+                    def json(self):
+                        return json.loads(self.text)
+
+                rt.orchestrator.gemini = GeminiAgentClient(api_key="stub-key", post_fn=lambda *a, **kw: _RawResp())
+                rt.simulator.inject_attack("LAYERING")
+                deadline = time.time() + 6.0
+                while not rt._cases and time.time() < deadline:
+                    time.sleep(0.1)
+                self.assertEqual(len(rt._cases), 1)
+                self.assertEqual(rt._cases[0].status, "GEMINI_RUNTIME_ERROR")
+            finally:
+                rt.simulator.stop()
+
+        # 2) Failed repair evidence grounding must raise GeminiRuntimeError and still create a case
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rt = SentinelRuntime(step_delay_sec=0.0, seed_initial_case=False, db_path=Path(tmpdir) / "bad_ref.db")
+            try:
+                def bad_ref_stub(url: str, json: dict, timeout: int = 25):
+                    sys_txt = json["systemInstruction"]["parts"][0]["text"]
+                    if "Decision Orchestrator Agent" in sys_txt:
+                        return _StubResp({"candidates": [{"content": {"parts": [{"text": json_dumps({
+                            "next_agent": "AGENT_ID",
+                            "action_type": "DISPATCH_SPECIALIST",
+                            "planning_rationale": "Dispatch ID",
+                            "challenge_query": "",
+                            "containment_tier": "MONITOR",
+                            "investigation_complete": False,
+                            "evidence_references": [{"ref_id": "INVALID_REF", "label": "X", "value": "Y"}],
+                        })}]}}]})
+                    return _StubResp({"candidates": [{"content": {"parts": [{"text": "{}"}]}}]})
+
+                rt.orchestrator.gemini = GeminiAgentClient(api_key="stub-key", post_fn=bad_ref_stub)
+                rt.simulator.inject_attack("SYNTHETIC_RING")
+                deadline = time.time() + 6.0
+                while not rt._cases and time.time() < deadline:
+                    time.sleep(0.1)
+                self.assertEqual(len(rt._cases), 1)
+                self.assertEqual(rt._cases[0].status, "GEMINI_RUNTIME_ERROR")
+            finally:
+                rt.simulator.stop()
+
 
 def json_dumps(obj: dict) -> str:
     return json.dumps(obj)
