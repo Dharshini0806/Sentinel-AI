@@ -142,7 +142,15 @@ class GeminiAgentClient:
                 "GEMINI_API_KEY is required for Phase 2 real multi-agent reasoning. "
                 "Set GEMINI_API_KEY in environment or configure it via the Gemini Engine modal."
             )
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        # Key goes in a header, NOT in the URL: new AQ.* "authorization keys" are rejected
+        # (401 ACCESS_TOKEN_TYPE_UNSUPPORTED) when sent as ?key=, and a URL key leaks into logs.
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        post_kwargs: dict[str, Any] = {"json": body, "timeout": 45}
+        if self._is_real_http:
+            post_kwargs["headers"] = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            }
         resp = None
         for attempt in range(6):
             if self._is_real_http:
@@ -153,7 +161,7 @@ class GeminiAgentClient:
                         time.sleep(4.1 - elapsed)
                     self._last_request_ts = time.monotonic()
             try:
-                resp = self._post_fn(url, json=body, timeout=45)
+                resp = self._post_fn(url, **post_kwargs)
             except requests.exceptions.Timeout as exc:
                 if attempt < 4:
                     time.sleep(3.0 * (attempt + 1))
@@ -177,7 +185,7 @@ class GeminiAgentClient:
                 continue
             print("===== GEMINI ERROR =====")
             print("MODEL:", model)
-            print("URL:", url)
+            print("URL:", url)  # no key in URL anymore
             print("STATUS:", status_code)
             print("BODY:", detail)
             print("========================")
