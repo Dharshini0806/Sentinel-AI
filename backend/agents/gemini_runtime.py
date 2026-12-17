@@ -127,6 +127,24 @@ class GeminiAgentClient:
                 return dotenv_key, model, "dotenv"
             return "", model, "none"
 
+    @staticmethod
+    def _env_or_dotenv_key() -> str:
+        return (
+            os.getenv("GEMINI_API_KEY", "").strip()
+            or os.getenv("GOOGLE_API_KEY", "").strip()
+            or _load_dotenv_key()
+        )
+
+    @staticmethod
+    def _build_request(api_key: str, model: str, body: dict[str, Any], real_http: bool) -> tuple[str, dict[str, Any]]:
+        # Key goes in a header, NOT in the URL: new AQ.* authorization keys are rejected
+        # (401 ACCESS_TOKEN_TYPE_UNSUPPORTED) when sent as ?key=, and a URL key leaks into logs.
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        kwargs: dict[str, Any] = {"json": body, "timeout": 45}
+        if real_http:
+            kwargs["headers"] = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+        return url, kwargs
+
     def status(self) -> dict[str, Any]:
         key, model, source = self._resolve_key_and_model()
         return {
@@ -136,21 +154,16 @@ class GeminiAgentClient:
         }
 
     def _call_generate_content(self, body: dict[str, Any]) -> dict[str, Any]:
-        api_key, model, _ = self._resolve_key_and_model()
+        api_key, model, _src = self._resolve_key_and_model()
         if not api_key:
             raise GeminiConfigError(
                 "GEMINI_API_KEY is required for Phase 2 real multi-agent reasoning. "
                 "Set GEMINI_API_KEY in environment or configure it via the Gemini Engine modal."
             )
-        # Key goes in a header, NOT in the URL: new AQ.* "authorization keys" are rejected
-        # (401 ACCESS_TOKEN_TYPE_UNSUPPORTED) when sent as ?key=, and a URL key leaks into logs.
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        post_kwargs: dict[str, Any] = {"json": body, "timeout": 45}
-        if self._is_real_http:
-            post_kwargs["headers"] = {
-                "Content-Type": "application/json",
-                "x-goog-api-key": api_key,
-            }
+        url, post_kwargs = self._build_request(api_key, model, body, self._is_real_http)
+        key_source = _src
+        fell_back_key = False
+        fell_back_model = False
         resp = None
         for attempt in range(6):
             if self._is_real_http:
@@ -183,9 +196,29 @@ class GeminiAgentClient:
                 delay = max(4.0, min(delay, 62.0))
                 time.sleep(delay)
                 continue
+            # Auto-recovery 1: a key pasted into the popup (runtime) is rejected -> use the Render env key.
+            if status_code in (400, 401, 403) and key_source == "runtime" and not fell_back_key:
+                env_key = self._env_or_dotenv_key()
+                if env_key and env_key != api_key:
+                    print(f"[gemini] runtime key rejected ({status_code}); falling back to environment key", flush=True)
+                    with self._lock:
+                        self._runtime_api_key = ""
+                        self._explicit_empty = False
+                    api_key, key_source, fell_back_key = env_key, "env", True
+                    url, post_kwargs = self._build_request(api_key, model, body, self._is_real_http)
+                    continue
+            # Auto-recovery 2: model name unknown (404) -> use the always-valid alias once.
+            if status_code == 404 and model != "gemini-flash-latest" and not fell_back_model:
+                print(f"[gemini] model '{model}' not found; falling back to gemini-flash-latest", flush=True)
+                with self._lock:
+                    self._runtime_model = "gemini-flash-latest"
+                model, fell_back_model = "gemini-flash-latest", True
+                url, post_kwargs = self._build_request(api_key, model, body, self._is_real_http)
+                continue
             print("===== GEMINI ERROR =====")
             print("MODEL:", model)
-            print("URL:", url)  # no key in URL anymore
+            print("URL:", url)
+            print("KEY_SOURCE:", key_source, "KEY_PREFIX:", api_key[:3] + "...", "LEN:", len(api_key))
             print("STATUS:", status_code)
             print("BODY:", detail)
             print("========================")
