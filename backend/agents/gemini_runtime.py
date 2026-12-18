@@ -102,8 +102,15 @@ class GeminiAgentClient:
         self._runtime_model = (model or "").strip()
         self._post_fn = post_fn
         self._is_real_http = post_fn is None
-        self._session = requests.Session() if self._is_real_http else None
+        self._thread_local = threading.local()
         self._last_request_ts = 0.0
+
+    def _get_session(self) -> requests.Session:
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._thread_local.session = sess
+        return sess
 
     def set_config(self, api_key: str, model: str | None = None) -> dict[str, Any]:
         with self._lock:
@@ -150,7 +157,7 @@ class GeminiAgentClient:
         # Key goes in a header, NOT in the URL: new AQ.* authorization keys are rejected
         # (401 ACCESS_TOKEN_TYPE_UNSUPPORTED) when sent as ?key=, and a URL key leaks into logs.
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        kwargs: dict[str, Any] = {"json": body, "timeout": 22}
+        kwargs: dict[str, Any] = {"json": body, "timeout": 45}
         if real_http:
             kwargs["headers"] = {"Content-Type": "application/json", "x-goog-api-key": api_key}
         return url, kwargs
@@ -186,8 +193,21 @@ class GeminiAgentClient:
                         time.sleep(0.25 - elapsed)
                     self._last_request_ts = time.monotonic()
             try:
-                post_callable = self._session.post if self._session is not None else self._post_fn
+                post_callable = self._get_session().post if self._is_real_http else self._post_fn
                 resp = post_callable(url, **post_kwargs)
+            except requests.exceptions.Timeout as exc:
+                next_model = next((m for m in self.FALLBACK_MODELS if m not in tried_models), None)
+                if next_model:
+                    print(f"[gemini] model '{model}' timed out; switching to '{next_model}'", flush=True)
+                    model = next_model
+                    tried_models.add(model)
+                    url, post_kwargs = self._build_request(api_key, model, body, self._is_real_http)
+                    continue
+                if attempt < 2:
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                safe_msg = str(exc).replace(api_key, "***")
+                raise GeminiRuntimeError(f"Gemini HTTP request failed: {safe_msg}") from exc
             except requests.exceptions.RequestException as exc:
                 if attempt < 2:
                     time.sleep(1.0 * (attempt + 1))
@@ -219,8 +239,11 @@ class GeminiAgentClient:
                         else ("503 high demand" if status_code == 503 else "429 daily quota exhausted")
                     )
                     print(f"[gemini] model '{model}' {reason}; switching to '{next_model}'", flush=True)
-                    with self._lock:
-                        self._runtime_model = next_model
+                    # Permanently update runtime model on 404/daily quota/503 from a slower default,
+                    # but prefer keeping fast lite models as the base instead of getting stuck on heavy models.
+                    if status_code in (404,) or is_daily_quota or "lite" in next_model:
+                        with self._lock:
+                            self._runtime_model = next_model
                     model = next_model
                     tried_models.add(model)
                     url, post_kwargs = self._build_request(api_key, model, body, self._is_real_http)

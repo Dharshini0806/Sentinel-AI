@@ -177,7 +177,7 @@ function renderCommandCenter() {
       <div style="font-size:12px; color:var(--text-secondary); margin-bottom:8px;">
         Exposure: <strong>${formatInr(latest.total_exposure_inr)}</strong> across ${latest.involved_banks.length} banks
       </div>
-      <div style="font-size:12px; color:var(--text-muted);">${escapeHtml(latest.summary.slice(0, 155))}…</div>
+      <div style="font-size:12px; color:var(--text-muted);">${escapeHtml((latest.summary || "").slice(0, 155))}…</div>
       <div class="latest-case-actions">
         <button class="mini-btn cyan-outline" data-open-cockpit="${escapeHtml(latest.case_id)}" type="button">Open Cockpit</button>
         <button class="mini-btn emerald-outline" data-open-graph="${escapeHtml(latest.ring_id)}" type="button">View Flow Graph</button>
@@ -1528,9 +1528,26 @@ function connectSse() {
     const ev = JSON.parse(e.data);
     state.selectedGraphRingId = ev.ring_id;
 
-if (state.selectedView === "graph") {
-  loadGraphForRing(ev.ring_id);
-}
+    if (state.selectedView === "graph") {
+      loadGraphForRing(ev.ring_id);
+    }
+    // Safety-net sync in case SSE misses investigation_started during network hiccups
+    setTimeout(async () => {
+      const hasCase = (state.snapshot?.cases || []).some((c) => c.ring_id === ev.ring_id);
+      if (!hasCase) {
+        try {
+          state.snapshot = await apiGet("/api/state");
+          const created = (state.snapshot.cases || []).find((c) => c.ring_id === ev.ring_id);
+          if (created) {
+            state.selectedCaseId = created.case_id;
+            state.selectedGraphRingId = created.ring_id;
+          }
+          renderAll();
+        } catch {
+          // ignore transient fetch errors
+        }
+      }
+    }, 2600);
     pushLiveTimelineEvent({
       step_id: `ATK-${ev.ring_id}`,
       investigation_id: ev.ring_id,

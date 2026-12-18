@@ -815,6 +815,23 @@ class TestSentinelPhase2(unittest.TestCase):
             finally:
                 rt.simulator.stop()
 
+    def test_gemini_timeout_switches_to_fallback_model(self) -> None:
+        import requests
+        called_urls: list[str] = []
+
+        def timeout_stub(url: str, **kwargs):
+            called_urls.append(url)
+            if "gemini-flash-latest" in url:
+                raise requests.exceptions.ReadTimeout("Read timed out")
+            return _StubResp({"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}] })
+
+        client = GeminiAgentClient(api_key="stub-key", model="gemini-flash-latest", post_fn=timeout_stub)
+        cand = client._call_generate_content({"contents": [{"parts": [{"text": "ping"}]}]})
+        self.assertIn("content", cand)
+        self.assertEqual(len(called_urls), 2)
+        self.assertIn("gemini-flash-latest", called_urls[0])
+        self.assertIn("gemini-flash-lite-latest", called_urls[1])
+
 
 def json_dumps(obj: dict) -> str:
     return json.dumps(obj)
