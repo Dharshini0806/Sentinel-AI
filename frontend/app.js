@@ -1553,6 +1553,14 @@ if (state.selectedView === "graph") {
     if (!state.snapshot) return;
     const ev = JSON.parse(e.data);
     const banks = ev.involved_banks || [];
+    const conf = ev.confidence || {
+      final_score: 0.0,
+      tier: "LOW",
+      formula: "Gemini 6-agent investigation in progress…",
+      factors: [],
+    };
+    const tier = conf.tier || "ELEVATED";
+    const priority = tier === "CRITICAL" ? "P1_CRITICAL" : (tier === "HIGH" ? "P2_HIGH" : "P3_MEDIUM");
     const existing = (state.snapshot.cases || []).find((c) => c.case_id === ev.case_id);
     if (!existing) {
       const bankHolds = {};
@@ -1561,19 +1569,14 @@ if (state.selectedView === "graph") {
         case_id: ev.case_id,
         investigation_id: ev.investigation_id,
         ring_id: ev.ring_id,
-        typology: `${ev.scenario_tag || "ANOMALY"}_INVESTIGATING`,
+        typology: ev.typology || `${ev.scenario_tag || "ANOMALY"}_INVESTIGATING`,
         status: "INVESTIGATING",
         queue: "ACTIVE",
         assigned_analyst: "Unassigned",
-        priority: "P2_HIGH",
-        severity: "ELEVATED",
-        recommended_action: "SWARM_INVESTIGATING",
-        confidence: {
-          final_score: 0.0,
-          tier: "LOW",
-          formula: "Gemini 6-agent investigation in progress…",
-          factors: [],
-        },
+        priority,
+        severity: tier,
+        recommended_action: ev.recommended_action || "SWARM_INVESTIGATING",
+        confidence: conf,
         total_exposure_inr: Number(ev.total_exposure_inr || 0),
         involved_banks: banks,
         suspect_account_tokens: ev.suspect_account_tokens || [],
@@ -1581,20 +1584,26 @@ if (state.selectedView === "graph") {
         bank_hold_status: bankHolds,
         created_at_ms: ev.timestamp_ms || Date.now(),
         updated_at_ms: ev.timestamp_ms || Date.now(),
-        summary: `Gemini multi-agent swarm investigating ${ev.dominant_signal} across ${banks.length || 4} banks…`,
+        summary: ev.summary || `Gemini multi-agent swarm investigating ${ev.dominant_signal} across ${banks.length || 4} banks…`,
         timeline_steps: [],
         blackboard: {},
         debate_session: { submissions: [], orchestrator_verdict: { collected_responses: {} } },
-        str_report: {},
+        str_report: ev.str_report || {},
         audit_trail: [],
       });
       state.selectedCaseId = ev.case_id;
       state.selectedGraphRingId = ev.ring_id;
+      state.snapshot.stats.active_rings = state.snapshot.cases.filter(
+        (c) => !["FALSE_POSITIVE", "CLOSED_FALSE_POSITIVE", "GEMINI_CONFIG_REQUIRED", "GEMINI_RUNTIME_ERROR"].includes(c.status)
+      ).length;
+      state.snapshot.stats.funds_protected_inr = state.snapshot.cases
+        .filter((c) => !["FALSE_POSITIVE", "CLOSED_FALSE_POSITIVE", "GEMINI_CONFIG_REQUIRED", "GEMINI_RUNTIME_ERROR"].includes(c.status))
+        .reduce((acc, c) => acc + c.total_exposure_inr, 0);
       renderAll();
       if (state.selectedView === "graph") {
         loadGraphForRing(ev.ring_id);
       }
-      showToast(`Case ${ev.case_id} created — Gemini Swarm Investigating ${ev.ring_id}`);
+      showToast(`Case ${ev.case_id} created (${conf.final_score}/100) — Gemini Swarm Investigating ${ev.ring_id}`);
     }
     pushLiveTimelineEvent({
       step_id: `START-${ev.investigation_id}`,
@@ -1608,7 +1617,7 @@ if (state.selectedView === "graph") {
       title: `Investigation Started → ${ev.dominant_signal}`,
       reasoning: `Triggered ${ev.investigation_id} (${ev.case_id}) for ${ev.ring_id} on dominant signal ${ev.dominant_signal}.`,
       citations: [{ type: "tx_token", ref_id: ev.trigger_tx_token, label: "Trigger Tx", value: ev.ring_id }],
-      confidence_score: null,
+      confidence_score: conf.final_score ?? null,
       duration_ms: 0,
       execution_mode: "SSE_STREAM",
     });
@@ -1651,6 +1660,9 @@ if (state.selectedView === "graph") {
     const matchingCase = (state.snapshot.cases || []).find((c) => c.case_id === ev.case_id || c.investigation_id === ev.investigation_id);
     if (ev.confidence_breakdown && matchingCase) {
       matchingCase.confidence = ev.confidence_breakdown;
+      matchingCase.severity = ev.confidence_breakdown.tier || matchingCase.severity;
+      renderCaseSelectors();
+      renderCommandCenter();
       if (state.selectedView === "cockpit" && getSelectedCase()?.case_id === matchingCase.case_id) {
         renderCockpit();
       }

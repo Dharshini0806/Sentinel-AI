@@ -45,6 +45,7 @@ class SentinelRuntime:
         self._lock = threading.RLock()
         self._sse_clients: list[queue.Queue[tuple[str, dict[str, Any]]]] = []
         self._cases: list[FraudCase] = []
+        self._active_investigations: dict[str, dict[str, Any]] = {}
         self._timeline_steps: list[TimelineStep] = []
         self._blackboards: dict[str, dict[str, Any]] = {}
         self._active_ring_id: str | None = None
@@ -60,10 +61,10 @@ class SentinelRuntime:
             on_timeline_step=self._handle_timeline_step,
             on_case_updated=self._handle_case_updated,
             on_blackboard_updated=self._handle_blackboard_updated,
-            on_investigation_started=lambda p: self._broadcast("investigation_started", p),
-            on_debate_progress=lambda p: self._broadcast("debate_progress", p),
-            on_confidence_updated=lambda p: self._broadcast("confidence_updated", p),
-            on_orchestrator_verdict=lambda p: self._broadcast("orchestrator_verdict", p),
+            on_investigation_started=self._handle_investigation_started,
+            on_debate_progress=self._handle_debate_progress,
+            on_confidence_updated=self._handle_confidence_updated,
+            on_orchestrator_verdict=self._handle_orchestrator_verdict,
             step_delay_sec=step_delay_sec,
         )
         self.simulator = ConsortiumSimulator(
@@ -277,20 +278,97 @@ class SentinelRuntime:
                 daemon=True,
             ).start()
 
+    def _handle_investigation_started(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            cid = payload["case_id"]
+            banks = payload.get("involved_banks", [])
+            conf = payload.get("confidence") or {"final_score": 0.0, "tier": "LOW", "formula": "Calculating…", "factors": []}
+            tier = conf.get("tier", "ELEVATED")
+            priority = (
+                "P1_CRITICAL" if tier == "CRITICAL" else ("P2_HIGH" if tier == "HIGH" else "P3_MEDIUM")
+            )
+            now_ms = int(payload.get("timestamp_ms") or time.time() * 1000)
+            self._active_investigations[cid] = {
+                "case_id": cid,
+                "investigation_id": payload["investigation_id"],
+                "ring_id": payload["ring_id"],
+                "typology": payload.get("typology") or f"{payload.get('scenario_tag', 'ANOMALY')}_INVESTIGATING",
+                "status": "INVESTIGATING",
+                "queue": "ACTIVE",
+                "assigned_analyst": "Unassigned",
+                "priority": priority,
+                "severity": tier,
+                "recommended_action": payload.get("recommended_action") or "SWARM_INVESTIGATING",
+                "confidence": conf,
+                "total_exposure_inr": float(payload.get("total_exposure_inr", 0.0)),
+                "involved_banks": banks,
+                "suspect_account_tokens": payload.get("suspect_account_tokens", []),
+                "suspect_tx_tokens": payload.get("suspect_tx_tokens", []),
+                "bank_hold_status": {b: "INVESTIGATING" for b in banks},
+                "created_at_ms": now_ms,
+                "updated_at_ms": now_ms,
+                "summary": payload.get("summary") or f"Investigating {payload.get('dominant_signal', '')}…",
+                "timeline_steps": [],
+                "blackboard": {},
+                "debate_session": {"submissions": [], "orchestrator_verdict": {"collected_responses": {}}},
+                "str_report": payload.get("str_report") or {},
+                "audit_trail": [],
+            }
+            self._active_ring_id = payload["ring_id"]
+        self._broadcast("investigation_started", payload)
+
+    def _handle_debate_progress(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            active = self._active_investigations.get(payload.get("case_id", ""))
+            if active:
+                ds = active.setdefault("debate_session", {"submissions": [], "orchestrator_verdict": {"collected_responses": {}}})
+                sub = payload.get("submission")
+                if sub:
+                    ds.setdefault("submissions", []).append(sub)
+                    if sub.get("agent_id") and sub.get("agent_id") != "AGENT_ORCH":
+                        ds.setdefault("orchestrator_verdict", {}).setdefault("collected_responses", {})[sub["agent_id"]] = sub
+        self._broadcast("debate_progress", payload)
+
+    def _handle_confidence_updated(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            cid = payload.get("case_id", "")
+            active = self._active_investigations.get(cid)
+            if active and payload.get("confidence_breakdown"):
+                active["confidence"] = payload["confidence_breakdown"]
+                active["severity"] = payload["confidence_breakdown"].get("tier", active["severity"])
+        self._broadcast("confidence_updated", payload)
+
+    def _handle_orchestrator_verdict(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            active = self._active_investigations.get(payload.get("case_id", ""))
+            if active and payload.get("verdict"):
+                active.setdefault("debate_session", {})["orchestrator_verdict"] = payload["verdict"]
+        self._broadcast("orchestrator_verdict", payload)
+
     def _handle_timeline_step(self, step: TimelineStep) -> None:
+        step_dict = step.to_dict()
         with self._lock:
             self._timeline_steps.append(step)
             if len(self._timeline_steps) > 400:
                 self._timeline_steps = self._timeline_steps[-400:]
-        self._broadcast("timeline_step", step.to_dict())
+            for active in self._active_investigations.values():
+                if active.get("investigation_id") == step.investigation_id:
+                    active.setdefault("timeline_steps", []).append(step_dict)
+                    break
+        self._broadcast("timeline_step", step_dict)
 
     def _handle_blackboard_updated(self, bb_dict: dict[str, Any]) -> None:
         with self._lock:
             self._blackboards[bb_dict["investigation_id"]] = bb_dict
+            for active in self._active_investigations.values():
+                if active.get("investigation_id") == bb_dict["investigation_id"]:
+                    active["blackboard"] = bb_dict
+                    break
         self._broadcast("blackboard_updated", bb_dict)
 
     def _handle_case_updated(self, case: FraudCase) -> None:
         with self._lock:
+            self._active_investigations.pop(case.case_id, None)
             self._persist_case(case)
             idx = next((i for i, c in enumerate(self._cases) if c.case_id == case.case_id), None)
             if idx is None:
@@ -447,9 +525,11 @@ class SentinelRuntime:
 
     def get_snapshot(self) -> dict[str, Any]:
         with self._lock:
-            cases_out = [c.to_dict() for c in self._cases]
+            active_list = list(reversed(list(self._active_investigations.values())))
+            persisted_ids = {c.case_id for c in self._cases}
+            cases_out = [c for c in active_list if c["case_id"] not in persisted_ids] + [c.to_dict() for c in self._cases]
             steps_out = [s.to_dict() for s in self._timeline_steps[-100:]]
-            ring_id = self._active_ring_id or (self._cases[0].ring_id if self._cases else None)
+            ring_id = self._active_ring_id or (cases_out[0]["ring_id"] if cases_out else None)
             latest_bb = None
             active_bbs = [bb for bb in self._blackboards.values() if bb.get("status") == "ACTIVE"]
             if active_bbs:

@@ -767,6 +767,54 @@ class TestSentinelPhase2(unittest.TestCase):
             finally:
                 rt.simulator.stop()
 
+    def test_gemini_503_immediate_failover_and_confidence_preservation(self) -> None:
+        # 1) 503 High Demand switches immediately to next healthy fallback model
+        called_urls: list[str] = []
+
+        def failover_503_stub(url: str, **kwargs):
+            called_urls.append(url)
+            if "gemini-flash-lite-latest" in url:
+                return _StubResp({"error": {"code": 503, "message": "This model is currently experiencing high demand."}}, status_code=503)
+            return _StubResp({"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}] })
+
+        client = GeminiAgentClient(api_key="stub-key", model="gemini-flash-lite-latest", post_fn=failover_503_stub)
+        cand = client._call_generate_content({"contents": [{"parts": [{"text": "ping"}]}]})
+        self.assertIn("content", cand)
+        self.assertEqual(len(called_urls), 2)
+        self.assertIn("gemini-flash-lite-latest", called_urls[0])
+        self.assertIn("gemini-2.5-flash-lite", called_urls[1])
+        self.assertEqual(client.status()["model"], "gemini-2.5-flash-lite")
+
+        # 2) Immediate INVESTIGATING snapshot + telemetry confidence & STR preserved even if all Gemini calls return 503
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rt = SentinelRuntime(step_delay_sec=0.0, seed_initial_case=False, db_path=Path(tmpdir) / "all_503.db")
+            try:
+                def all_503_stub(url: str, **kwargs):
+                    return _StubResp({"error": {"code": 503, "message": "UNAVAILABLE"}}, status_code=503)
+
+                rt.orchestrator.gemini = GeminiAgentClient(api_key="stub-key", post_fn=all_503_stub)
+                # Speed up test by skipping final retry sleep
+                import backend.agents.gemini_runtime as gr
+                orig_sleep = gr.time.sleep
+                gr.time.sleep = lambda _s: None
+                try:
+                    rt.simulator.inject_attack("LAYERING")
+                    deadline = time.time() + 6.0
+                    while not rt._cases and time.time() < deadline:
+                        time.sleep(0.05)
+                finally:
+                    gr.time.sleep = orig_sleep
+
+                self.assertEqual(len(rt._cases), 1)
+                c = rt._cases[0]
+                self.assertEqual(c.status, "GEMINI_RUNTIME_ERROR")
+                self.assertGreater(c.confidence.final_score, 70.0)
+                self.assertEqual(len(c.confidence.factors), 5)
+                self.assertTrue(c.str_report.get("report_id", "").startswith("FIU-STR-"))
+                self.assertEqual(len(rt.graph.get_ring_subgraph(c.ring_id)["edges"]), 6)
+            finally:
+                rt.simulator.stop()
+
 
 def json_dumps(obj: dict) -> str:
     return json.dumps(obj)

@@ -100,8 +100,9 @@ class GeminiAgentClient:
         self._explicit_empty = api_key is not None and not api_key.strip()
         self._runtime_api_key = (api_key or "").strip()
         self._runtime_model = (model or "").strip()
-        self._post_fn = post_fn or requests.post
+        self._post_fn = post_fn
         self._is_real_http = post_fn is None
+        self._session = requests.Session() if self._is_real_http else None
         self._last_request_ts = 0.0
 
     def set_config(self, api_key: str, model: str | None = None) -> dict[str, Any]:
@@ -115,10 +116,10 @@ class GeminiAgentClient:
     FALLBACK_MODELS: tuple[str, ...] = (
         "gemini-flash-lite-latest",
         "gemini-2.5-flash-lite",
-        "gemini-3.1-flash-lite-preview",
-        "gemini-3-flash-preview",
         "gemini-2.5-flash",
         "gemini-flash-latest",
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
     )
 
     def _resolve_key_and_model(self) -> tuple[str, str, str]:
@@ -149,7 +150,7 @@ class GeminiAgentClient:
         # Key goes in a header, NOT in the URL: new AQ.* authorization keys are rejected
         # (401 ACCESS_TOKEN_TYPE_UNSUPPORTED) when sent as ?key=, and a URL key leaks into logs.
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        kwargs: dict[str, Any] = {"json": body, "timeout": 45}
+        kwargs: dict[str, Any] = {"json": body, "timeout": 22}
         if real_http:
             kwargs["headers"] = {"Content-Type": "application/json", "x-goog-api-key": api_key}
         return url, kwargs
@@ -176,19 +177,20 @@ class GeminiAgentClient:
         resp = None
         last_status = 0
         last_detail = ""
-        for attempt in range(10):
+        for attempt in range(12):
             if self._is_real_http:
                 with self._lock:
                     now = time.monotonic()
                     elapsed = now - self._last_request_ts
-                    if elapsed < 1.2:
-                        time.sleep(1.2 - elapsed)
+                    if elapsed < 0.25:
+                        time.sleep(0.25 - elapsed)
                     self._last_request_ts = time.monotonic()
             try:
-                resp = self._post_fn(url, **post_kwargs)
+                post_callable = self._session.post if self._session is not None else self._post_fn
+                resp = post_callable(url, **post_kwargs)
             except requests.exceptions.RequestException as exc:
                 if attempt < 2:
-                    time.sleep(1.5 * (attempt + 1))
+                    time.sleep(1.0 * (attempt + 1))
                     continue
                 safe_msg = str(exc).replace(api_key, "***")
                 raise GeminiRuntimeError(f"Gemini HTTP request failed: {safe_msg}") from exc
@@ -207,11 +209,15 @@ class GeminiAgentClient:
                 status_code == 429
                 and any(tok in detail for tok in ("PerDay", "per day", "FreeTier", "limit: 20"))
             )
-            # Auto-recovery 1: 404 or daily free-tier quota exhausted -> immediately switch to next fallback model
-            if status_code == 404 or is_daily_quota:
+            # Auto-recovery 1: 404, 503 (overloaded), or daily quota 429 -> switch immediately to next healthy fallback model
+            if status_code in (404, 503) or is_daily_quota:
                 next_model = next((m for m in self.FALLBACK_MODELS if m not in tried_models), None)
                 if next_model:
-                    reason = "404 not found" if status_code == 404 else "429 daily quota exhausted"
+                    reason = (
+                        "404 not found"
+                        if status_code == 404
+                        else ("503 high demand" if status_code == 503 else "429 daily quota exhausted")
+                    )
                     print(f"[gemini] model '{model}' {reason}; switching to '{next_model}'", flush=True)
                     with self._lock:
                         self._runtime_model = next_model
@@ -220,10 +226,10 @@ class GeminiAgentClient:
                     url, post_kwargs = self._build_request(api_key, model, body, self._is_real_http)
                     continue
 
-            if status_code in (429, 503) and attempt < 4:
+            if status_code in (429, 503) and attempt < 8:
                 match = re.search(r"retry(?:Delay| in)\s*[:\"]*\s*([0-9]+(?:\.[0-9]+)?)s", detail, re.IGNORECASE)
-                delay = float(match.group(1)) + 1.0 if match else (6.0 * (attempt + 1))
-                delay = max(2.0, min(delay, 30.0))
+                delay = float(match.group(1)) + 0.5 if match else (2.0 * (attempt + 1))
+                delay = max(1.5, min(delay, 12.0))
                 time.sleep(delay)
                 continue
             # Auto-recovery 2: a key pasted into the popup (runtime) is rejected -> use the Render env key.
@@ -244,11 +250,6 @@ class GeminiAgentClient:
             print("STATUS:", status_code)
             print("BODY:", detail)
             print("========================")
-            if status_code == 401 and "ACCESS_TOKEN_TYPE_UNSUPPORTED" in detail and api_key.startswith("AQ."):
-                raise GeminiConfigError(
-                    "Invalid GEMINI_API_KEY format ('AQ.*' token rejected with 401 ACCESS_TOKEN_TYPE_UNSUPPORTED). "
-                    "Please configure a valid Google AI Studio API key (starting with 'AIza...') in .env or the Gemini Engine modal."
-                )
             raise GeminiRuntimeError(f"Gemini API error ({status_code or 'unknown'}): {detail}")
 
         if resp is None or not getattr(resp, "ok", False):
@@ -297,7 +298,7 @@ class GeminiAgentClient:
         user_prompt = (
             "Inspect the current Investigation Blackboard JSON below and decide the next dynamic step.\n"
             "You MUST choose valid ref_id strings from valid_evidence_catalog in evidence_references.\n\n"
-            f"BLACKBOARD_STATE:\n{json.dumps(ctx, indent=2)}"
+            f"BLACKBOARD_STATE:\n{json.dumps(ctx)}"
         )
         body = {
             "systemInstruction": {"parts": [{"text": system_text}]},
@@ -341,7 +342,7 @@ class GeminiAgentClient:
                             f"TASK_INSTRUCTION: {task_instruction}\n\n"
                             "First invoke your forensic tools to inspect real evidence on the Blackboard. "
                             "Then provide structured JSON citing exact ref_ids from valid_evidence_catalog.\n\n"
-                            f"BLACKBOARD_STATE:\n{json.dumps(ctx, indent=2)}"
+                            f"BLACKBOARD_STATE:\n{json.dumps(ctx)}"
                         )
                     }
                 ],
@@ -455,8 +456,8 @@ class GeminiAgentClient:
             f"{f'SUGGESTED_STANCE: {stance_hint}' if stance_hint else ''}\n"
             "Inspect the Blackboard & prior debate submissions below. Cite exact ref_id values from "
             "valid_evidence_catalog in `evidence`.\n\n"
-            f"BLACKBOARD_STATE:\n{json.dumps(ctx, indent=2)}\n\n"
-            f"CURRENT_DEBATE_SUBMISSIONS:\n{json.dumps(debate_session.to_dict()['submissions'], indent=2)}"
+            f"BLACKBOARD_STATE:\n{json.dumps(ctx)}\n\n"
+            f"CURRENT_DEBATE_SUBMISSIONS:\n{json.dumps(debate_session.to_dict()['submissions'])}"
         )
         body = {
             "systemInstruction": {"parts": [{"text": system_text}]},

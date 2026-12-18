@@ -35,7 +35,7 @@ class DynamicAgentOrchestrator:
         on_debate_progress: Callable[[dict[str, Any]], None] | None = None,
         on_confidence_updated: Callable[[dict[str, Any]], None] | None = None,
         on_orchestrator_verdict: Callable[[dict[str, Any]], None] | None = None,
-        step_delay_sec: float = 0.15,
+        step_delay_sec: float = 0.04,
     ) -> None:
         self.graph_engine = graph_engine
         self.gemini = gemini_client or GeminiAgentClient()
@@ -94,6 +94,9 @@ class DynamicAgentOrchestrator:
             evidence_references=[trigger_cite],
         )
 
+        baseline_bd = tool_compute_confidence_meter(forensics)
+        blackboard.confidence_breakdown = baseline_bd.to_dict()
+
         if self.on_investigation_started:
             init_banks = forensics.get("banks", [])
             init_accts = sorted(
@@ -101,6 +104,25 @@ class DynamicAgentOrchestrator:
                 | {e["dst_acct_token"] for e in forensics.get("edges", [])}
             )
             init_txs = [e["tx_token"] for e in forensics.get("edges", [])]
+            init_tier = (
+                "CRITICAL_CONSORTIUM_FREEZE_AND_STR"
+                if baseline_bd.final_score >= 85.0
+                else ("RECOMMEND_PND_HOLD" if baseline_bd.final_score >= 70.0 else "STEP_UP_CHALLENGE")
+            )
+            init_typology = f"{forensics.get('scenario_tag', 'MULE')}_NETWORK (INVESTIGATING)"
+            init_rationale = (
+                f"Pre-screener telemetry triggered {inv_id} on {dominant_signal} across {len(init_banks)} banks "
+                f"(baseline weighted confidence {baseline_bd.final_score}/100). Multi-agent Gemini swarm actively investigating."
+            )
+            init_str = build_fiu_ind_str(
+                case_id=case_id,
+                ring_id=ring_id,
+                typology=init_typology,
+                forensics=forensics,
+                confidence=baseline_bd,
+                executive_rationale=init_rationale,
+                recommended_action=init_tier,
+            )
             self.on_investigation_started(
                 {
                     "investigation_id": inv_id,
@@ -109,10 +131,15 @@ class DynamicAgentOrchestrator:
                     "scenario_tag": forensics.get("scenario_tag", "ANOMALY"),
                     "dominant_signal": dominant_signal,
                     "trigger_tx_token": trigger_tx,
+                    "typology": init_typology,
+                    "recommended_action": init_tier,
+                    "confidence": baseline_bd.to_dict(),
                     "involved_banks": init_banks,
                     "total_exposure_inr": forensics.get("unique_exposure_inr", 0.0),
                     "suspect_account_tokens": init_accts,
                     "suspect_tx_tokens": init_txs,
+                    "summary": init_rationale,
+                    "str_report": init_str,
                     "timestamp_ms": int(time.time() * 1000),
                 }
             )
@@ -285,7 +312,9 @@ class DynamicAgentOrchestrator:
                 agent_ms = max(1, int((time.perf_counter() - t_agent_start) * 1000))
 
                 blackboard.record_agent_output(next_agent, agent_json)
-                if next_agent == "AGENT_RISK":
+                if next_agent in ("AGENT_ID", "AGENT_TX", "AGENT_GRAPH", "AGENT_RISK") or is_challenge_turn:
+                    if is_challenge_turn:
+                        blackboard.resolve_challenges_for(next_agent, agent_json.get("reasoning", ""))
                     bd = tool_compute_confidence_meter(
                         forensics,
                         id_res=blackboard.agent_outputs.get("AGENT_ID"),
@@ -295,16 +324,6 @@ class DynamicAgentOrchestrator:
                     )
                     blackboard.confidence_breakdown = bd.to_dict()
                 if is_challenge_turn:
-                    blackboard.resolve_challenges_for(next_agent, agent_json.get("reasoning", ""))
-                    if "AGENT_RISK" in blackboard.agent_outputs or blackboard.confidence_breakdown is not None:
-                        bd = tool_compute_confidence_meter(
-                            forensics,
-                            id_res=blackboard.agent_outputs.get("AGENT_ID"),
-                            tx_res=blackboard.agent_outputs.get("AGENT_TX"),
-                            graph_res=blackboard.agent_outputs.get("AGENT_GRAPH"),
-                            rebuttal_verified=bool(blackboard.resolved_challenges),
-                        )
-                        blackboard.confidence_breakdown = bd.to_dict()
                     step_type = "REBUTTAL"
                     msg_type = "REBUTTAL"
                     title = f"Challenge Rebuttal ({spec.name})"
@@ -491,6 +510,7 @@ class DynamicAgentOrchestrator:
                 forensics=forensics,
                 blackboard=blackboard,
                 steps=steps,
+                debate_session=debate_session,
                 err_kind=err_kind,
                 err_msg=str(exc),
             )
@@ -604,17 +624,88 @@ class DynamicAgentOrchestrator:
         forensics: dict[str, Any],
         blackboard: InvestigationBlackboard,
         steps: list[TimelineStep],
+        debate_session: DebateSession | None = None,
         err_kind: str,
         err_msg: str,
     ) -> FraudCase:
         now_ms = int(time.time() * 1000)
         banks = forensics.get("banks", [])
-        empty_conf = ConfidenceBreakdown(
-            final_score=0.0,
-            tier="LOW",
-            formula="Awaiting Gemini multi-agent reasoning (no simulated scores emitted).",
-            factors=[],
+        suspect_accounts = sorted(
+            {e["src_acct_token"] for e in forensics.get("edges", [])}
+            | {e["dst_acct_token"] for e in forensics.get("edges", [])}
         )
+        suspect_txs = [e["tx_token"] for e in forensics.get("edges", [])]
+
+        if err_kind == "GEMINI_CONFIG_REQUIRED":
+            confidence = ConfidenceBreakdown(
+                final_score=0.0,
+                tier="LOW",
+                formula="Awaiting Gemini multi-agent reasoning (no simulated scores emitted).",
+                factors=[],
+            )
+            typology = f"PENDING_GEMINI ({forensics.get('scenario_tag', 'ANOMALY')})"
+            rec_action = "CONFIGURE_GEMINI_API_KEY"
+            priority = "P3_MEDIUM"
+            hold_status = {b: "AWAITING_AI" for b in banks}
+            str_report: dict[str, Any] = {}
+            debate_out: dict[str, Any] = {}
+        else:
+            # Preserve real 5-factor telemetry ConfidenceBreakdown, STR report, and any completed Gemini specialist submissions
+            confidence = tool_compute_confidence_meter(
+                forensics,
+                id_res=blackboard.agent_outputs.get("AGENT_ID"),
+                tx_res=blackboard.agent_outputs.get("AGENT_TX"),
+                graph_res=blackboard.agent_outputs.get("AGENT_GRAPH"),
+                rebuttal_verified=bool(blackboard.resolved_challenges),
+            )
+            blackboard.confidence_breakdown = confidence.to_dict()
+            typology = (
+                blackboard.agent_outputs.get("AGENT_RISK", {}).get("typology")
+                or f"{forensics.get('scenario_tag', 'MULE')}_NETWORK (PARTIAL_AI)"
+            )
+            rec_action = (
+                "CRITICAL_CONSORTIUM_FREEZE_AND_STR"
+                if confidence.final_score >= 85.0
+                else ("RECOMMEND_PND_HOLD" if confidence.final_score >= 70.0 else "STEP_UP_CHALLENGE")
+            )
+            priority = (
+                "P1_CRITICAL"
+                if confidence.tier == "CRITICAL"
+                else ("P2_HIGH" if confidence.tier == "HIGH" else ("P3_MEDIUM" if confidence.tier == "ELEVATED" else "P4_LOW"))
+            )
+            hold_status = {b: "HOLD_RECOMMENDED" for b in banks}
+            if debate_session and debate_session.submissions:
+                verdict = debate_session.collect_and_synthesize(
+                    orchestrator_claim=f"Partial consensus ({rec_action}) after {err_kind}",
+                    orchestrator_evidence=list(blackboard.valid_refs.values())[:2],
+                    orchestrator_confidence=confidence.final_score,
+                    orchestrator_reasoning=f"Synthesized {len(debate_session.submissions)} specialist submissions prior to {err_msg}",
+                )
+                blackboard.debate_session = debate_session.to_dict()
+                if self.on_orchestrator_verdict:
+                    self.on_orchestrator_verdict(
+                        {
+                            "investigation_id": inv_id,
+                            "case_id": case_id,
+                            "ring_id": ring_id,
+                            "verdict": verdict,
+                            "timestamp_ms": now_ms,
+                        }
+                    )
+            debate_out = blackboard.debate_session or {}
+            str_report = build_fiu_ind_str(
+                case_id=case_id,
+                ring_id=ring_id,
+                typology=typology,
+                forensics=forensics,
+                confidence=confidence,
+                executive_rationale=(
+                    f"Telemetry-verified cross-bank anomaly ({confidence.final_score}/100, {confidence.tier}) "
+                    f"with {len(blackboard.agent_outputs)} Gemini specialists completed prior to API interruption: {err_msg}"
+                ),
+                recommended_action=rec_action,
+            )
+
         blocked_audit = AuditEvent(
             audit_id=f"AUD-{uuid.uuid4().hex[:8].upper()}",
             case_id=case_id,
@@ -629,25 +720,26 @@ class DynamicAgentOrchestrator:
             case_id=case_id,
             investigation_id=inv_id,
             ring_id=ring_id,
-            typology=f"PENDING_GEMINI ({forensics.get('scenario_tag', 'ANOMALY')})",
+            typology=typology,
             status=err_kind,
             queue="ACTIVE",
             assigned_analyst="Unassigned",
-            priority="P3_MEDIUM",
-            severity="LOW",
-            recommended_action="CONFIGURE_GEMINI_API_KEY",
-            confidence=empty_conf,
+            priority=priority,
+            severity=confidence.tier,
+            recommended_action=rec_action,
+            confidence=confidence,
             total_exposure_inr=forensics.get("unique_exposure_inr", 0.0),
             involved_banks=banks,
-            suspect_account_tokens=[],
-            suspect_tx_tokens=[e["tx_token"] for e in forensics.get("edges", [])],
-            bank_hold_status={b: "AWAITING_AI" for b in banks},
+            suspect_account_tokens=suspect_accounts if err_kind != "GEMINI_CONFIG_REQUIRED" else [],
+            suspect_tx_tokens=suspect_txs,
+            bank_hold_status=hold_status,
             created_at_ms=now_ms,
             updated_at_ms=now_ms,
             summary=err_msg,
             timeline_steps=steps,
             blackboard=blackboard.to_dict(),
-            str_report={},
+            debate_session=debate_out,
+            str_report=str_report,
             audit_trail=[blocked_audit],
         )
         if self.on_case_updated:
