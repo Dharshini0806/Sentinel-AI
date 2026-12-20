@@ -90,7 +90,6 @@ Sentinel AI addresses these challenges through collaborative AI-powered investig
 
 ## Frontend
 
-- React
 - JavaScript
 - HTML
 - CSS
